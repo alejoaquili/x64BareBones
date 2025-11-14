@@ -7,6 +7,8 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <limits.h>
+#include <stdint.h>
 
 /* Global defines */
 struct BMFSEntry
@@ -39,7 +41,7 @@ struct BMFSEntry entry;
 void *pentry = &entry;
 char *BlockMap;
 char *FileBlocks;
-char Directory[4096];
+char Directory[4096] __attribute__((aligned(8)));
 char DiskInfo[512];
 
 /* Built-in functions */
@@ -233,7 +235,7 @@ void list()
 {
 	int tint;
 
-	printf("%s\nDisk Size: %d MiB\n", diskname, disksize);
+	printf("%s\nDisk Size: %u MiB\n", diskname, disksize);
 	printf("Name                            |            Size (B)|      Reserved (MiB)\n");
 	printf("==========================================================================\n");
 	for (tint = 0; tint < 64; tint++)			// Max 64 entries
@@ -249,7 +251,7 @@ void list()
 		}
 		else										// Valid entry
 		{
-			printf("%-32s %20lld %20lld\n", entry.FileName, entry.FileSize, (entry.ReservedBlocks*2));
+			printf("%-32s %20llu %20llu\n", entry.FileName, entry.FileSize, (entry.ReservedBlocks*2));
 		}
 	}
 }
@@ -303,13 +305,14 @@ int initialize(char *diskname, char *size, char *mbr, char *boot, char *kernel)
 		if (isdigit(ch))
 		{
 			unsigned int n = ch - '0';
-			if (diskSize * 10 > diskSize ) // Make sure we don't overflow
+			// Check for overflow before multiplying: diskSize * 10 + n would overflow if diskSize > (ULLONG_MAX - n) / 10
+			if (diskSize == 0) // First loop iteration
 			{
-				diskSize *= 10;
 				diskSize += n;
 			}
-			else if (diskSize == 0) // First loop iteration
+			else if (diskSize <= (ULLONG_MAX - n) / 10)
 			{
+				diskSize *= 10;
 				diskSize += n;
 			}
 			else
@@ -364,7 +367,8 @@ int initialize(char *diskname, char *size, char *mbr, char *boot, char *kernel)
 	{
 		while (diskSizeFactor--)
 		{
-			if (diskSize * 1024 > diskSize ) // Make sure we don't overflow
+			// Check for overflow before multiplying: diskSize * 1024 would overflow if diskSize > ULLONG_MAX / 1024
+			if (diskSize <= ULLONG_MAX / 1024)
 			{
 				diskSize *= 1024;
 			}
@@ -403,7 +407,7 @@ int initialize(char *diskname, char *size, char *mbr, char *boot, char *kernel)
 		bootFile = fopen(boot, "rb");
 		if (bootFile == NULL )
 		{
-			printf("Error: Unable to open %s file '%s'\n", bootFileType, boot);
+			printf("Error: Unable to open %s file '%s'\n", (bootFileType ? bootFileType : "boot"), boot);
 			ret = 1;
 		}
 	}
@@ -444,7 +448,7 @@ int initialize(char *diskname, char *size, char *mbr, char *boot, char *kernel)
 	}
 
 	// Fill the disk image with zeros.
-	if (ret == 0)
+	if (ret == 0 && buffer != NULL && disk != NULL)
 	{
 		double percent;
 		memset(buffer, 0, bufferSize);
@@ -475,14 +479,14 @@ int initialize(char *diskname, char *size, char *mbr, char *boot, char *kernel)
 	}
 
 	// Format the disk.
-	if (ret == 0)
+	if (ret == 0 && disk != NULL)
 	{
 		rewind(disk);
 		format();
 	}
 
 	// Write the master boot record if it was specified by the caller.
-	if (ret == 0 && mbrFile !=NULL)
+	if (ret == 0 && mbrFile != NULL && disk != NULL && buffer != NULL)
 	{
 		printf("Writing master boot record.\n");
 		fseek(disk, 0, SEEK_SET);
@@ -496,15 +500,15 @@ int initialize(char *diskname, char *size, char *mbr, char *boot, char *kernel)
 		}
 		else
 		{
-			printf("Error: Failed to read file '%s'\n", mbr);
+			printf("Error: Failed to read file '%s'\n", (mbr ? mbr : "MBR"));
 			ret = 1;
 		}
 	}
 
 	// Write the boot loader if it was specified by the caller.
-	if (ret == 0 && bootFile !=NULL)
+	if (ret == 0 && bootFile != NULL && disk != NULL && buffer != NULL)
 	{
-		printf("Writing %s file.\n", bootFileType);
+		printf("Writing %s file.\n", (bootFileType ? bootFileType : "boot"));
 		fseek(disk, 8192, SEEK_SET);
 		for (;;)
 		{
@@ -519,7 +523,7 @@ int initialize(char *diskname, char *size, char *mbr, char *boot, char *kernel)
 			}
 			else
 			{
-				if (ferror(disk))
+				if (disk != NULL && ferror(disk))
 				{
 					printf("Error: Failed to read file '%s'\n", boot);
 					ret = 1;
@@ -531,7 +535,7 @@ int initialize(char *diskname, char *size, char *mbr, char *boot, char *kernel)
 
 	// Write the kernel if it was specified by the caller. The kernel must
 	// immediately follow the boot loader on disk (i.e. no seek needed.)
-	if (ret == 0 && kernelFile !=NULL)
+	if (ret == 0 && kernelFile != NULL && disk != NULL && buffer != NULL)
 	{
 		printf("Writing kernel.\n");
 		for (;;)
@@ -544,16 +548,16 @@ int initialize(char *diskname, char *size, char *mbr, char *boot, char *kernel)
 					printf("Error: Failed to write disk '%s'\n", diskname);
 					ret = 1;
 				}
-			}
-			else
+		}
+		else
+		{
+			if (disk != NULL && ferror(disk))
 			{
-				if (ferror(disk))
-				{
-					printf("Error: Failed to read file '%s'\n", kernel);
-					ret = 1;
-				}
-				break;
+				printf("Error: Failed to read file '%s'\n", kernel);
+				ret = 1;
 			}
+			break;
+		}
 		}
 	}
 
@@ -617,7 +621,7 @@ void create(char *filename, unsigned long long maxsize)
 	{
 		unsigned long long blocks_requested = maxsize / 2; // how many blocks to allocate
 		unsigned long long num_blocks = disksize / 2; // number of blocks in the disk
-		char dir_copy[4096]; // copy of directory
+		char dir_copy[4096] __attribute__((aligned(8))); // copy of directory
 		int num_used_entries = 0; // how many entries of Directory are either used or deleted
 		int first_free_entry = -1; // where to put new entry
 		int tint;
@@ -684,7 +688,7 @@ void create(char *filename, unsigned long long maxsize)
 
 		if (new_file_start == 0) 
 		{
-			printf("Cannot create file of size %lld MiB.\n", maxsize);
+			printf("Cannot create file of size %llu MiB.\n", maxsize);
 			return;
 		}
 
